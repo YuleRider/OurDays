@@ -47,7 +47,7 @@ jobs:
 
       - name: Smoke-test a fresh installation
         env:
-          OURDAYS_CI_DB_PORT: ${{ job.services.mysql.ports[3306] }}
+          OURDAYS_CI_DB_PORT: ${{ job.services.mysql.ports['3306'] }}
           OURDAYS_CI_DB_PASSWORD: ci-only-not-a-secret
         shell: bash
         run: |
