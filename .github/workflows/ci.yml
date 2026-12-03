@@ -1,0 +1,97 @@
+name: OurDays CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  php-install:
+    name: PHP 8.3 / MySQL 8.4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-not-a-secret
+          MYSQL_DATABASE: ourdays
+          MYSQL_USER: ourdays
+          MYSQL_PASSWORD: ci-only-not-a-secret
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83ddac # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@cd6127cb78bee3e8082180cb391013d204ef9f # 2.37.0
+        with:
+          php-version: '8.3'
+          extensions: mysqli, gd, exif, curl
+          coverage: none
+
+      - name: Check PHP syntax
+        run: git ls-files -z -- '*.php' | xargs -0 -r -n 1 php -l
+
+      - name: Smoke-test a fresh installation
+        env:
+          OURDAYS_CI_DB_PORT: ${{ job.services.mysql.ports[3306] }}
+          OURDAYS_CI_DB_PASSWORD: ci-only-not-a-secret
+        shell: bash
+        run: |
+          log=$(mktemp)
+          trap 'rm -f "$log" config/app.php' EXIT
+          php <<'PHP'
+          <?php
+          $config = require 'config/app.example.php';
+          $config['database']['port'] = (int) getenv('OURDAYS_CI_DB_PORT');
+          $config['database']['password'] = getenv('OURDAYS_CI_DB_PASSWORD');
+          umask(0077);
+          if (file_put_contents('config/app.php', "<?php\nreturn " . var_export($config, true) . ";\n") === false) {
+              exit(1);
+          }
+          PHP
+
+          # The installer writes generated passwords and a security code to stdout.
+          php tools/install.php >/dev/null
+
+          check_accounts() {
+            php <<'PHP'
+          <?php
+          require 'public/admin/CoupleStories.php';
+          $accounts = c_all('SELECT user, pw FROM login ORDER BY user');
+          if (array_column($accounts, 'user') !== ['couple_a', 'couple_b'] ||
+              !preg_match('/^[a-f0-9]{32}$/D', ourdays_config()['security_code'])) {
+              fwrite(STDERR, "Expected two demo accounts and a generated security code.\n");
+              exit(1);
+          }
+          echo hash('sha256', serialize([$accounts, ourdays_config()['security_code']]));
+          PHP
+          }
+
+          before=$(check_accounts)
+          if php tools/install.php >/dev/null 2>"$log"; then
+            echo 'The installer unexpectedly accepted a populated database.' >&2
+            exit 1
+          fi
+          grep -Fq 'Database is not empty.' "$log" || {
+            echo 'The installer did not report the expected nonempty-database check.' >&2
+            exit 1
+          }
+          after=$(check_accounts)
+          if [[ "$before" != "$after" ]]; then
+            echo 'The second installation attempt changed existing accounts or configuration.' >&2
+            exit 1
+          fi
